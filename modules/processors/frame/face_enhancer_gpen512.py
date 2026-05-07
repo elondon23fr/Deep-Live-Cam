@@ -24,7 +24,7 @@ from modules.processors.frame._onnx_enhancer import (
 
 NAME = "DLC.FACE-ENHANCER-GPEN512"
 INPUT_SIZE = 512
-MODEL_URL = "https://github.com/harisreedhar/Face-Upscalers-ONNX/releases/download/GPEN-BFR/GPEN-BFR-512.onnx"
+MODEL_URL = "https://github.com/harisreedhar/Face-Upscalers-ONNX/releases/download/Models/GPEN-BFR-512.onnx"
 MODEL_FILE = "GPEN-BFR-512.onnx"
 
 ENHANCER = None
@@ -82,18 +82,25 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
         return temp_frame
 
 
-def process_frame(source_face: Face | None, temp_frame: Frame) -> Frame:
+def process_frame(source_face: Face | None, temp_frame: Frame,
+                  detected_faces=None) -> Frame:
+    if detected_faces is not None:
+        if not detected_faces:
+            return temp_frame
+        many_faces_mode = getattr(modules.globals, "many_faces", False)
+        if many_faces_mode:
+            for face in detected_faces:
+                temp_frame = enhance_face(temp_frame, face)
+            return temp_frame
+        return enhance_face(temp_frame, detected_faces[0])
     target_face = get_one_face(temp_frame)
     if target_face is None:
         return temp_frame
     return enhance_face(temp_frame, target_face)
 
 
-def process_frame_v2(temp_frame: Frame) -> Frame:
-    target_face = get_one_face(temp_frame)
-    if target_face:
-        temp_frame = enhance_face(temp_frame, target_face)
-    return temp_frame
+def process_frame_v2(temp_frame: Frame, detected_faces=None) -> Frame:
+    return process_frame(None, temp_frame, detected_faces=detected_faces)
 
 
 def process_frames(

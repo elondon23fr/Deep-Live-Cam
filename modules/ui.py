@@ -401,15 +401,44 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
             else "disabled"
         ),
     )
-    live_button.place(relx=0.65, rely=0.83, relwidth=0.2, relheight=0.03)
+    # Largeur réduite pour libérer de la place au bouton Virtual Cam à droite.
+    live_button.place(relx=0.65, rely=0.83, relwidth=0.10, relheight=0.03)
     ToolTip(live_button, _("Start real-time face swap using webcam"))
+
+    # --- Bouton Virtual Cam : même flux que Live, mais chaque frame swappée
+    # est aussi envoyée au driver OBS Virtual Camera via pyvirtualcam.
+    # Réutilise le même camera_index que Live et la même fenêtre Preview. ---
+    virtualcam_button = ctk.CTkButton(
+        root,
+        text=_("Virtual Cam"),
+        cursor="hand2",
+        command=lambda: webcam_preview(
+            root,
+            (
+                camera_indices[camera_names.index(camera_variable.get())]
+                if camera_names and camera_names[0] != "No cameras found"
+                else None
+            ),
+            virtual_cam=True,
+        ),
+        state=(
+            "normal"
+            if camera_names and camera_names[0] != "No cameras found"
+            else "disabled"
+        ),
+    )
+    virtualcam_button.place(relx=0.76, rely=0.83, relwidth=0.18, relheight=0.03)
+    ToolTip(
+        virtualcam_button,
+        _("Mode Live + sortie vers OBS Virtual Camera (Discord/TikTok/etc.)"),
+    )
     # --- End Camera Selection ---
 
     # --- Face Enhancer Dropdown ---
-    enhancer_options = ["None", "GFPGAN", "GPEN-512", "GPEN-256"]
+    enhancer_options = ["None", "GFPGAN-512", "GPEN-512", "GPEN-256"]
     enhancer_key_map = {
         "None": None,
-        "GFPGAN": "face_enhancer",
+        "GFPGAN-512": "face_enhancer",
         "GPEN-512": "face_enhancer_gpen512",
         "GPEN-256": "face_enhancer_gpen256",
     }
@@ -417,7 +446,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     # Determine initial value from current fp_ui state
     initial_enhancer = "None"
     if modules.globals.fp_ui.get("face_enhancer", False):
-        initial_enhancer = "GFPGAN"
+        initial_enhancer = "GFPGAN-512"
     elif modules.globals.fp_ui.get("face_enhancer_gpen512", False):
         initial_enhancer = "GPEN-512"
     elif modules.globals.fp_ui.get("face_enhancer_gpen256", False):
@@ -990,12 +1019,28 @@ def update_preview(frame_number: int = 0) -> None:
         PREVIEW.deiconify()
 
 
-def webcam_preview(root: ctk.CTk, camera_index: int):
+def webcam_preview(root: ctk.CTk, camera_index: int, virtual_cam: bool = False):
+    """Ouvre la Preview webcam avec face swap.
+
+    Args:
+        virtual_cam: si True, chaque frame swappée est aussi envoyée au
+            driver OBS Virtual Camera via pyvirtualcam. La fenêtre Preview
+            reste visible en parallèle. Limite V1 : non supporté en mode
+            map_faces (la popup mapper a sa propre boucle).
+    """
     global POPUP_LIVE
 
     if POPUP_LIVE and POPUP_LIVE.winfo_exists():
         update_status("Source x Target Mapper is already open.")
         POPUP_LIVE.focus()
+        return
+
+    # Garde V1 : Virtual Cam ne traverse pas le chemin map_faces.
+    if virtual_cam and modules.globals.map_faces:
+        update_status(
+            "Virtual Cam non supporté en mode Map Faces. "
+            "Désactivez Map Faces pour utiliser Virtual Cam."
+        )
         return
 
     if not modules.globals.map_faces:
@@ -1006,7 +1051,7 @@ def webcam_preview(root: ctk.CTk, camera_index: int):
         from modules.face_analyser import get_face_analyser
         get_face_analyser()
         get_face_swapper()
-        create_webcam_preview(camera_index)
+        create_webcam_preview(camera_index, virtual_cam=virtual_cam)
     else:
         modules.globals.source_target_map = []
         create_source_target_popup_for_webcam(
@@ -1100,7 +1145,8 @@ def _capture_thread_func(cap, capture_queue, stop_event):
 
 
 def _processing_thread_func(capture_queue, processed_queue, stop_event,
-                            camera_fps: float = 30.0):
+                            camera_fps: float = 30.0,
+                            virtual_cam=None):
     """Processing thread: takes raw frames from capture_queue, runs face
     detection (throttled), applies face swap/enhancement, and puts results
     into processed_queue.
@@ -1108,6 +1154,9 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
     Args:
         camera_fps: Actual camera frame rate — used to compute how many
             frames to skip between face detections (~80ms target).
+        virtual_cam: instance pyvirtualcam.Camera optionnelle. Si fournie,
+            chaque frame swappée est envoyée au driver OBS Virtual Camera
+            en pleine résolution (avant le resize de la Preview).
     """
     frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
     source_image = None
@@ -1220,6 +1269,23 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
                 2,
             )
 
+        # Sortie OBS Virtual Camera : envoie la frame swappée en résolution
+        # complète (avant le resize destiné à la Preview), pour que les
+        # consommateurs (Discord, TikTok, OBS Studio) reçoivent du 1080p
+        # natif et pas la version réduite à la fenêtre. pyvirtualcam attend
+        # du RGB uint8 par défaut → cvtColor BGR→RGB requis (~1-2 ms à 1080p).
+        if virtual_cam is not None:
+            try:
+                rgb_frame = cv2.cvtColor(temp_frame, cv2.COLOR_BGR2RGB)
+                virtual_cam.send(rgb_frame)
+            except Exception as e:
+                # On loggue une seule fois pour éviter de spammer la console
+                # si le driver est dans un état dégradé. La Preview continue
+                # de fonctionner normalement.
+                if not getattr(virtual_cam, "_dlc_send_error_logged", False):
+                    print(f"[VirtualCam] Erreur lors de l'envoi: {e}")
+                    virtual_cam._dlc_send_error_logged = True
+
         # Queue the processed frame as BGR; the display thread resizes to the
         # preview window first and then runs cvtColor on the (much smaller)
         # buffer — cheaper than converting the full 1080p frame here.
@@ -1236,7 +1302,7 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event,
                 pass
 
 
-def create_webcam_preview(camera_index: int):
+def create_webcam_preview(camera_index: int, virtual_cam: bool = False):
     global preview_label, PREVIEW
 
     cap = VideoCapturer(camera_index)
@@ -1246,6 +1312,40 @@ def create_webcam_preview(camera_index: int):
 
     camera_fps = cap.actual_fps
     print(f"[webcam] Camera running at {cap.actual_width}x{cap.actual_height}@{camera_fps:.0f}fps")
+
+    # --- Init OBS Virtual Camera (optionnel) ---
+    # Doit être fait APRÈS cap.start() pour connaître la résolution et le FPS
+    # réels de la caméra. En cas d'échec (driver OBS absent, pyvirtualcam non
+    # installé, dimensions invalides), on libère la caméra et on abandonne
+    # avec un message clair — pas de fallback silencieux.
+    vcam = None
+    if virtual_cam:
+        try:
+            import pyvirtualcam
+        except ImportError as e:
+            update_status(f"pyvirtualcam non installé: {e}")
+            cap.release()
+            return
+        try:
+            vcam = pyvirtualcam.Camera(
+                width=cap.actual_width,
+                height=cap.actual_height,
+                fps=int(round(cap.actual_fps or 30)),
+                backend="obs",
+            )
+            update_status(
+                f"Virtual Cam active: {cap.actual_width}x{cap.actual_height}"
+                f"@{int(round(cap.actual_fps or 30))}fps"
+            )
+            print(
+                f"[VirtualCam] OBS Virtual Camera ouverte "
+                f"({cap.actual_width}x{cap.actual_height}@"
+                f"{int(round(cap.actual_fps or 30))}fps)"
+            )
+        except Exception as e:
+            update_status(f"OBS Virtual Camera indisponible: {e}")
+            cap.release()
+            return
 
     preview_label.configure(width=PREVIEW_DEFAULT_WIDTH, height=PREVIEW_DEFAULT_HEIGHT)
     PREVIEW.deiconify()
@@ -1264,10 +1364,10 @@ def create_webcam_preview(camera_index: int):
     )
     cap_thread.start()
 
-    # Start processing thread
+    # Start processing thread (vcam transmis au thread pour l'envoi par frame)
     proc_thread = threading.Thread(
         target=_processing_thread_func,
-        args=(capture_queue, processed_queue, stop_event, camera_fps),
+        args=(capture_queue, processed_queue, stop_event, camera_fps, vcam),
         daemon=True,
     )
     proc_thread.start()
@@ -1278,6 +1378,14 @@ def create_webcam_preview(camera_index: int):
         cap_thread.join(timeout=2.0)
         proc_thread.join(timeout=2.0)
         cap.release()
+        # Ferme le device OBS Virtual Camera si ouvert (libère le driver pour
+        # un prochain run). On capture l'exception pour que le cleanup
+        # principal aboutisse même si la fermeture échoue.
+        if vcam is not None:
+            try:
+                vcam.close()
+            except Exception as e:
+                print(f"[VirtualCam] Erreur lors de la fermeture: {e}")
         PREVIEW.withdraw()
 
     # Poll at ~2x camera FPS (Nyquist) so we pick up frames promptly

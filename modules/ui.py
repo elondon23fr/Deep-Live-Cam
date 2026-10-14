@@ -332,6 +332,7 @@ def save_switch_states():
         "mouth_mask_size": modules.globals.mouth_mask_size,
         "capture_resolution": list(modules.globals.capture_resolution),
         "det_size": modules.globals.det_size,
+        "capture_fps": modules.globals.capture_fps,
     }
     try:
         with open("switch_states.json", "w") as f:
@@ -373,6 +374,8 @@ def load_switch_states():
                 pass
         if state.get("det_size") in (160, 320, 640):
             modules.globals.det_size = int(state["det_size"])
+        if state.get("capture_fps") in (30, 60):
+            modules.globals.capture_fps = int(state["capture_fps"])
     except FileNotFoundError:
         pass
     except (OSError, json.JSONDecodeError):
@@ -750,8 +753,19 @@ class MainWindow(QMainWindow):
         self.btn_live = QPushButton(_("Live"))
         self.btn_live.setEnabled(cam_ok)
         self.btn_live.setToolTip(_("Start real-time face swap using webcam"))
-        self.btn_live.clicked.connect(self._on_live)
+        self.btn_live.clicked.connect(lambda _checked=False: self._on_live())
         grid.addWidget(self.btn_live, 0, 2)
+
+        # Virtual Cam: same flow as Live, but every processed frame is also
+        # sent to the OBS Virtual Camera driver via pyvirtualcam (TikTok LIVE
+        # Studio / Discord / OBS read it as a regular webcam).
+        self.btn_vcam = QPushButton(_("Virtual Cam"))
+        self.btn_vcam.setEnabled(cam_ok)
+        self.btn_vcam.setToolTip(_(
+            "Live + output to OBS Virtual Camera (TikTok LIVE Studio, Discord...)"
+        ))
+        self.btn_vcam.clicked.connect(lambda _checked=False: self._on_live(virtual_cam=True))
+        grid.addWidget(self.btn_vcam, 0, 3)
 
         # Row 1: capture resolution
         grid.addWidget(QLabel(_("Resolution:")), 1, 0)
@@ -779,7 +793,7 @@ class MainWindow(QMainWindow):
             "30fps choice. qHD often works too. HD/FHD typically drop to "
             "~10fps on USB 2.0 webcams due to isochronous bandwidth limits."
         ))
-        grid.addWidget(self.cb_resolution, 1, 1, 1, 2)
+        grid.addWidget(self.cb_resolution, 1, 1, 1, 3)
 
         # Row 2: face detection size
         grid.addWidget(QLabel(_("Det size:")), 2, 0)
@@ -802,10 +816,32 @@ class MainWindow(QMainWindow):
             "Face detection input resolution. Lower = faster, less accurate at "
             "distance. Changes take effect on next face analyser init."
         ))
-        grid.addWidget(self.cb_det_size, 2, 1, 1, 2)
+        grid.addWidget(self.cb_det_size, 2, 1, 1, 3)
+
+        # Row 3: capture FPS
+        grid.addWidget(QLabel(_("FPS:")), 3, 0)
+        self.cb_fps = QComboBox()
+        self._fps_options = [30, 60]
+        for v in self._fps_options:
+            self.cb_fps.addItem(f"{v} fps")
+        cur_fps = int(getattr(modules.globals, "capture_fps", 30))
+        self.cb_fps.setCurrentIndex(
+            self._fps_options.index(cur_fps) if cur_fps in self._fps_options else 0
+        )
+        self.cb_fps.currentIndexChanged.connect(self._on_fps_change)
+        self.cb_fps.setToolTip(_(
+            "Requested webcam frame rate. 30 fps halves the processing load "
+            "compared to 60 fps. Applies on next Live start."
+        ))
+        grid.addWidget(self.cb_fps, 3, 1, 1, 3)
 
         grid.setColumnStretch(1, 1)
         return card
+
+    def _on_fps_change(self, idx: int) -> None:
+        if 0 <= idx < len(self._fps_options):
+            modules.globals.capture_fps = self._fps_options[idx]
+            save_switch_states()
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):
@@ -1039,7 +1075,7 @@ class MainWindow(QMainWindow):
             _PREVIEW.refresh_frame(0)
             _PREVIEW.show()
 
-    def _on_live(self) -> None:
+    def _on_live(self, virtual_cam: bool = False) -> None:
         idx = self.cb_camera.currentIndex()
         if idx < 0 or idx >= len(self._camera_indices):
             update_status("No camera available")
@@ -1057,10 +1093,12 @@ class MainWindow(QMainWindow):
             from modules.processors.frame.face_swapper import get_face_swapper
             get_face_analyser()
             get_face_swapper()
-            _open_webcam_preview(camera_index)
+            _open_webcam_preview(camera_index, virtual_cam=virtual_cam)
         else:
             modules.globals.source_target_map = []
-            _open_live_mapper_dialog(camera_index, modules.globals.source_target_map)
+            _open_live_mapper_dialog(
+                camera_index, modules.globals.source_target_map, virtual_cam=virtual_cam
+            )
 
     def closeEvent(self, event):
         # Treat OS-level close as Destroy click
@@ -1168,12 +1206,29 @@ class _CaptureWorker(QThread):
 class _ProcessingWorker(QThread):
     """Pulls raw frames, runs detect/swap/enhance, pushes processed frames."""
 
-    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float):
+    def __init__(self, capture_queue, processed_queue, stop_event, camera_fps: float,
+                 vcam=None):
         super().__init__()
         self._cq = capture_queue
         self._pq = processed_queue
         self._stop = stop_event
         self._fps = camera_fps
+        # Optional pyvirtualcam.Camera (BGR format): each processed frame is
+        # sent at full resolution, before the preview window downsizes it.
+        self._vcam = vcam
+        self._vcam_error_logged = False
+
+    def _send_to_vcam(self, frame: np.ndarray) -> None:
+        try:
+            if frame.shape[1] != self._vcam.width or frame.shape[0] != self._vcam.height:
+                frame = cv2.resize(frame, (self._vcam.width, self._vcam.height))
+            self._vcam.send(np.ascontiguousarray(frame))
+        except Exception as e:
+            # Log once only: if the driver is degraded we don't want to spam
+            # the console. The preview keeps working normally.
+            if not self._vcam_error_logged:
+                print(f"[VirtualCam] Erreur lors de l'envoi: {e}")
+                self._vcam_error_logged = True
 
     def run(self) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
@@ -1310,6 +1365,9 @@ class _ProcessingWorker(QThread):
                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
                 )
 
+            if self._vcam is not None:
+                self._send_to_vcam(temp_frame)
+
             try:
                 self._pq.put_nowait(temp_frame)
             except queue.Full:
@@ -1324,9 +1382,10 @@ class _ProcessingWorker(QThread):
 
 
 class WebcamPreviewWindow(QWidget):
-    def __init__(self, camera_index: int):
+    def __init__(self, camera_index: int, virtual_cam: bool = False):
         super().__init__()
-        self.setWindowTitle("Live Preview")
+        self.setWindowTitle("Live Preview — Virtual Cam" if virtual_cam else "Live Preview")
+        self._vcam = None
         self.resize(PREVIEW_DEFAULT_WIDTH, PREVIEW_DEFAULT_HEIGHT)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -1337,7 +1396,7 @@ class WebcamPreviewWindow(QWidget):
 
         self._cap = VideoCapturer(camera_index)
         req_w, req_h = modules.globals.capture_resolution
-        if not self._cap.start(req_w, req_h, 60):
+        if not self._cap.start(req_w, req_h, int(modules.globals.capture_fps)):
             update_status("Failed to start camera")
             QTimer.singleShot(0, self.close)
             return
@@ -1348,6 +1407,31 @@ class WebcamPreviewWindow(QWidget):
             f"{self._cap.actual_height}@{camera_fps:.0f}fps"
         )
 
+        # --- OBS Virtual Camera (optional) ---
+        # Opened AFTER cap.start() to know the real camera size/fps. On failure
+        # (OBS driver missing, pyvirtualcam not installed) we abort with a clear
+        # message instead of silently falling back to a plain Live.
+        if virtual_cam:
+            vcam_fps = int(round(camera_fps or modules.globals.capture_fps))
+            try:
+                import pyvirtualcam
+                self._vcam = pyvirtualcam.Camera(
+                    width=self._cap.actual_width,
+                    height=self._cap.actual_height,
+                    fps=vcam_fps,
+                    fmt=pyvirtualcam.PixelFormat.BGR,
+                    backend="obs",
+                )
+            except Exception as e:
+                update_status(f"OBS Virtual Camera indisponible: {e}")
+                QTimer.singleShot(0, self.close)
+                return
+            update_status(
+                f"Virtual Cam active: {self._cap.actual_width}x"
+                f"{self._cap.actual_height}@{vcam_fps}fps"
+            )
+            print(f"[VirtualCam] OBS Virtual Camera ouverte ({self._vcam.device})")
+
         self._capture_queue: queue.Queue = queue.Queue(maxsize=2)
         self._processed_queue: queue.Queue = queue.Queue(maxsize=2)
         self._stop_event = threading.Event()
@@ -1356,7 +1440,8 @@ class WebcamPreviewWindow(QWidget):
             self._cap, self._capture_queue, self._stop_event
         )
         self._processing_worker = _ProcessingWorker(
-            self._capture_queue, self._processed_queue, self._stop_event, camera_fps
+            self._capture_queue, self._processed_queue, self._stop_event, camera_fps,
+            vcam=self._vcam,
         )
         self._capture_worker.start()
         self._processing_worker.start()
@@ -1414,17 +1499,26 @@ class WebcamPreviewWindow(QWidget):
                 cap.release()
             except Exception:
                 pass
+        # Free the OBS Virtual Camera driver for the next run — only after the
+        # processing worker has stopped sending to it.
+        vcam = getattr(self, "_vcam", None)
+        if vcam is not None:
+            try:
+                vcam.close()
+            except Exception as e:
+                print(f"[VirtualCam] Erreur lors de la fermeture: {e}")
+            self._vcam = None
         global _WEBCAM_PREVIEW
         if _WEBCAM_PREVIEW is self:
             _WEBCAM_PREVIEW = None
         event.accept()
 
 
-def _open_webcam_preview(camera_index: int) -> None:
+def _open_webcam_preview(camera_index: int, virtual_cam: bool = False) -> None:
     global _WEBCAM_PREVIEW
     if _WEBCAM_PREVIEW is not None:
         _WEBCAM_PREVIEW.close()
-    _WEBCAM_PREVIEW = WebcamPreviewWindow(camera_index)
+    _WEBCAM_PREVIEW = WebcamPreviewWindow(camera_index, virtual_cam=virtual_cam)
     _WEBCAM_PREVIEW.show()
 
 
@@ -1535,9 +1629,10 @@ class MapperDialog(QDialog):
 class LiveMapperDialog(QDialog):
     """Source × Target mapper for live webcam mode."""
 
-    def __init__(self, camera_index: int, mapping: list):
+    def __init__(self, camera_index: int, mapping: list, virtual_cam: bool = False):
         super().__init__(_MAIN)
         self._camera_index = camera_index
+        self._virtual_cam = virtual_cam
         self._map = mapping
         self.setWindowTitle(_("Source x Target Mapper"))
         self.resize(POPUP_LIVE_WIDTH, POPUP_LIVE_HEIGHT)
@@ -1646,7 +1741,7 @@ class LiveMapperDialog(QDialog):
             simplify_maps()
             self.set_status("Mappings successfully submitted!")
             self.accept()
-            _open_webcam_preview(self._camera_index)
+            _open_webcam_preview(self._camera_index, virtual_cam=self._virtual_cam)
         else:
             self.set_status("At least 1 source with target is required!")
 
@@ -1658,10 +1753,11 @@ def _open_mapper_dialog(start_cb: Callable, mapping: list) -> None:
     _MAPPER.show()
 
 
-def _open_live_mapper_dialog(camera_index: int, mapping: list) -> None:
+def _open_live_mapper_dialog(camera_index: int, mapping: list,
+                             virtual_cam: bool = False) -> None:
     global _LIVE_MAPPER
     close_mapper_window()
-    _LIVE_MAPPER = LiveMapperDialog(camera_index, mapping)
+    _LIVE_MAPPER = LiveMapperDialog(camera_index, mapping, virtual_cam=virtual_cam)
     _LIVE_MAPPER.show()
 
 

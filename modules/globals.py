@@ -88,6 +88,10 @@ det_size: int = DEFAULT_DET_SIZE
 # on USB 2.0. Higher 16:9 tiers (540/720/1080) selectable in UI.
 capture_resolution: tuple = (640, 480)
 
+# Webcam capture FPS requested at Live start (30 | 60). 30 by default: at 60
+# every frame is detected/swapped, which roughly doubles CPU/GPU load.
+capture_fps: int = 30
+
 # --- END OF FILE globals.py ---
 
 import threading

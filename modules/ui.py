@@ -1081,6 +1081,14 @@ class MainWindow(QMainWindow):
             update_status("No camera available")
             return
         camera_index = self._camera_indices[idx]
+        # Reading from the OBS Virtual Camera while writing to it is a feedback
+        # loop: the preview shows coloured noise instead of the webcam.
+        if virtual_cam and "obs virtual camera" in self._camera_names[idx].lower():
+            update_status(
+                "Entrée = OBS Virtual Camera : choisissez votre vraie webcam "
+                "(ex. Logi C270) dans Select Camera — OBS Virtual Camera est la sortie."
+            )
+            return
         if _LIVE_MAPPER is not None and _LIVE_MAPPER.isVisible():
             update_status("Source x Target Mapper is already open.")
             _LIVE_MAPPER.raise_()
